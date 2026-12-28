@@ -15,28 +15,37 @@ type stubVerifier struct {
 	err    error
 }
 
-func (s stubVerifier) Verify(_ context.Context, rawToken string, expectedAudience string) (*access.Claims, error) {
+func (s stubVerifier) Verify(
+	_ context.Context,
+	rawToken string,
+	expectedAudience string,
+) (*access.Claims, error) {
 	if rawToken == "" {
 		return nil, access.ErrMissingToken
 	}
+
 	if s.err != nil {
 		return nil, s.err
 	}
+
 	if expectedAudience != "aud-r640" {
 		return nil, access.ErrAudienceMismatch
 	}
+
 	return s.claims, nil
 }
 
 func TestServerRoutingAndAuth(t *testing.T) {
 	var gotAuth string
 	var gotCFHeader string
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotAuth = r.Header.Get("Authorization")
-		gotCFHeader = r.Header.Get("Cf-Access-Jwt-Assertion")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("idrac-ok"))
-	}))
+	backend := httptest.NewServer(
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth = r.Header.Get("Authorization")
+			gotCFHeader = r.Header.Get("Cf-Access-Jwt-Assertion")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("idrac-ok"))
+		}),
+	)
 	defer backend.Close()
 
 	t.Setenv("TEST_R640_IDRAC_PASSWORD", "test-secret")
@@ -53,9 +62,13 @@ func TestServerRoutingAndAuth(t *testing.T) {
 		},
 	}
 
-	srv, err := NewServer(cfg, stubVerifier{
-		claims: &access.Claims{Email: "alex@goodkind.io"},
-	}, nil)
+	srv, err := NewServer(
+		cfg,
+		stubVerifier{
+			claims: &access.Claims{Email: "alex@goodkind.io"},
+		},
+		nil,
+	)
 	if err != nil {
 		t.Fatalf("NewServer failed: %v", err)
 	}
@@ -77,7 +90,11 @@ func TestServerRoutingAndAuth(t *testing.T) {
 
 	// Missing JWT returns 401.
 	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodGet, "http://collingwood-r640-1-idrac.infra.goodkind.io/redfish/v1/", nil)
+	req = httptest.NewRequest(
+		http.MethodGet,
+		"http://collingwood-r640-1-idrac.infra.goodkind.io/redfish/v1/",
+		nil,
+	)
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("missing JWT status = %d, want 401", rec.Code)
@@ -85,16 +102,22 @@ func TestServerRoutingAndAuth(t *testing.T) {
 
 	// Valid JWT proxies with Basic auth and strips Cf-Access-Jwt-Assertion.
 	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodGet, "http://collingwood-r640-1-idrac.infra.goodkind.io/redfish/v1/", nil)
+	req = httptest.NewRequest(
+		http.MethodGet,
+		"http://collingwood-r640-1-idrac.infra.goodkind.io/redfish/v1/",
+		nil,
+	)
 	req.Header.Set("Cf-Access-Jwt-Assertion", "valid.jwt.token")
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("valid JWT status = %d, want 200", rec.Code)
 	}
+
 	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("root:test-secret"))
 	if gotAuth != wantAuth {
 		t.Fatalf("upstream Authorization = %q, want %q", gotAuth, wantAuth)
 	}
+
 	if gotCFHeader != "" {
 		t.Fatalf("expected Cf-Access-Jwt-Assertion to be stripped, got %q", gotCFHeader)
 	}

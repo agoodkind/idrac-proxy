@@ -1,4 +1,5 @@
-// Package proxy authenticates incoming requests with Cloudflare Access and forwards them to configured Dell iDRAC origins.
+// Package proxy authenticates requests with Cloudflare Access and forwards
+// them to configured Dell iDRAC origins.
 package proxy
 
 import (
@@ -17,6 +18,29 @@ import (
 	"time"
 
 	"github.com/agoodkind/idrac-proxy/internal/access"
+)
+
+const (
+	dialTimeout         = 15 * time.Second
+	dialKeepAlive       = 30 * time.Second
+	tlsHandshakeTimeout = 10 * time.Second
+)
+
+var (
+	// ErrNoTargets reports a Config containing zero iDRAC target entries.
+	ErrNoTargets = errors.New("config must declare at least one idrac target")
+	// ErrEmptyPublicHost reports a TargetConfig with an empty public_host.
+	ErrEmptyPublicHost = errors.New("target public_host cannot be empty")
+	// ErrMissingAudience reports a TargetConfig without an audience tag.
+	ErrMissingAudience = errors.New("target missing audience")
+	// ErrMissingUsername reports a TargetConfig without an iDRAC username.
+	ErrMissingUsername = errors.New("target missing username")
+	// ErrMissingPasswordEnv reports a TargetConfig without password_env.
+	ErrMissingPasswordEnv = errors.New("target missing password_env")
+	// ErrUnsetPasswordEnv reports a missing or empty password env variable.
+	ErrUnsetPasswordEnv = errors.New("target required environment variable is unset or empty")
+	// ErrInvalidUpstreamURL reports a malformed or schemeless upstream_url.
+	ErrInvalidUpstreamURL = errors.New("target invalid upstream_url")
 )
 
 // TargetConfig describes one iDRAC backend routed by public hostname.
@@ -54,69 +78,45 @@ type Server struct {
 	logger   *slog.Logger
 }
 
-// NewServer constructs a Server from Config, failing immediately if any required password environment variable is missing.
+// NewServer constructs a Server from Config, failing if any target setting or
+// required password environment variable is missing.
+//
+// Each TargetConfig entry is validated at startup and bound to its lowercase
+// public_host with a dedicated reverse proxy and Basic auth header.
+//
+// Example Config:
+//
+//	Config{
+//	  TeamDomain: "example.cloudflareaccess.com",
+//	  Targets: []TargetConfig{
+//	    {
+//	      PublicHost:  "r640-idrac.infra.example.com",
+//	      UpstreamURL: "https://10.0.0.10",
+//	      Audience:    "aud-tag",
+//	      Username:    "root",
+//	      PasswordEnv: "R640_IDRAC_PASSWORD",
+//	    },
+//	  },
+//	}
 func NewServer(cfg Config, verifier TokenVerifier, logger *slog.Logger) (*Server, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+
 	if len(cfg.Targets) == 0 {
-		return nil, errors.New("config must declare at least one iDRAC target")
+		return nil, ErrNoTargets
 	}
 
 	targets := make(map[string]*routedTarget, len(cfg.Targets))
 	for _, targetCfg := range cfg.Targets {
-		host := strings.ToLower(strings.TrimSpace(targetCfg.PublicHost))
-		if host == "" {
-			return nil, errors.New("target public_host cannot be empty")
-		}
-		if targetCfg.Audience == "" {
-			return nil, fmt.Errorf("target %q missing audience", host)
-		}
-		if targetCfg.Username == "" {
-			return nil, fmt.Errorf("target %q missing username", host)
-		}
-		if targetCfg.PasswordEnv == "" {
-			return nil, fmt.Errorf("target %q missing password_env", host)
-		}
-		password := os.Getenv(targetCfg.PasswordEnv)
-		if password == "" {
-			return nil, fmt.Errorf("target %q required environment variable %s is unset or empty", host, targetCfg.PasswordEnv)
+		host, routed, err := buildTarget(targetCfg)
+		if err != nil {
+			logger.Error("invalid target config", "host", targetCfg.PublicHost, "error", err)
+
+			return nil, err
 		}
 
-		upstream, err := url.Parse(targetCfg.UpstreamURL)
-		if err != nil || upstream.Scheme == "" || upstream.Host == "" {
-			return nil, fmt.Errorf("target %q invalid upstream_url %q", host, targetCfg.UpstreamURL)
-		}
-
-		basicAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte(targetCfg.Username+":"+password))
-		transport := &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-			DialContext: (&net.Dialer{
-				Timeout:   15 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
-			TLSHandshakeTimeout: 10 * time.Second,
-			TLSClientConfig: &tls.Config{
-				MinVersion:         tls.VersionTLS12,
-				InsecureSkipVerify: targetCfg.InsecureSkipVerify,
-			},
-		}
-
-		rp := &httputil.ReverseProxy{
-			Rewrite: func(pr *httputil.ProxyRequest) {
-				pr.SetURL(upstream)
-				pr.Out.Host = upstream.Host
-				pr.Out.Header.Del("Cf-Access-Jwt-Assertion")
-				pr.Out.Header.Set("Authorization", basicAuth)
-			},
-			Transport: transport,
-		}
-
-		targets[host] = &routedTarget{
-			audience:    targetCfg.Audience,
-			basicHeader: basicAuth,
-			proxy:       rp,
-		}
+		targets[host] = routed
 	}
 
 	return &Server{
@@ -126,40 +126,162 @@ func NewServer(cfg Config, verifier TokenVerifier, logger *slog.Logger) (*Server
 	}, nil
 }
 
-// ServeHTTP handles /healthz and authenticates all other requests before proxying to the matching iDRAC origin.
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/healthz" {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok\n"))
+func buildTarget(targetCfg TargetConfig) (string, *routedTarget, error) {
+	host := strings.ToLower(strings.TrimSpace(targetCfg.PublicHost))
+	if host == "" {
+		slog.Error("target config missing public_host", "err", ErrEmptyPublicHost)
+
+		return "", nil, ErrEmptyPublicHost
+	}
+
+	if targetCfg.Audience == "" {
+		slog.Error("target config missing audience", "host", host, "err", ErrMissingAudience)
+
+		return "", nil, fmt.Errorf("%w: %s", ErrMissingAudience, host)
+	}
+
+	if targetCfg.Username == "" {
+		slog.Error("target config missing username", "host", host, "err", ErrMissingUsername)
+
+		return "", nil, fmt.Errorf("%w: %s", ErrMissingUsername, host)
+	}
+
+	if targetCfg.PasswordEnv == "" {
+		slog.Error("target config missing password_env", "host", host, "err", ErrMissingPasswordEnv)
+
+		return "", nil, fmt.Errorf("%w: %s", ErrMissingPasswordEnv, host)
+	}
+
+	password := os.Getenv(targetCfg.PasswordEnv)
+	if password == "" {
+		slog.Error(
+			"target password env var unset",
+			"host",
+			host,
+			"env",
+			targetCfg.PasswordEnv,
+			"err",
+			ErrUnsetPasswordEnv,
+		)
+
+		return "", nil, fmt.Errorf("%w: %s (%s)", ErrUnsetPasswordEnv, host, targetCfg.PasswordEnv)
+	}
+
+	upstream, err := url.Parse(targetCfg.UpstreamURL)
+	if err != nil || upstream.Scheme == "" || upstream.Host == "" {
+		slog.Error(
+			"target config invalid upstream_url",
+			"host",
+			host,
+			"url",
+			targetCfg.UpstreamURL,
+			"err",
+			ErrInvalidUpstreamURL,
+		)
+
+		return "", nil, fmt.Errorf(
+			"%w: %s (%q)",
+			ErrInvalidUpstreamURL,
+			host,
+			targetCfg.UpstreamURL,
+		)
+	}
+
+	basicAuth := "Basic " + base64.StdEncoding.EncodeToString(
+		[]byte(targetCfg.Username+":"+password),
+	)
+	tlsConfig := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+	}
+	if targetCfg.InsecureSkipVerify {
+		tlsConfig.InsecureSkipVerify = true // #nosec G402 -- operator-configured iDRAC self-signed TLS option
+	}
+
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   dialTimeout,
+			KeepAlive: dialKeepAlive,
+		}).DialContext,
+		TLSHandshakeTimeout: tlsHandshakeTimeout,
+		TLSClientConfig:     tlsConfig,
+	}
+
+	reverseProxy := &httputil.ReverseProxy{
+		Rewrite: func(proxyReq *httputil.ProxyRequest) {
+			proxyReq.SetURL(upstream)
+			proxyReq.Out.Host = upstream.Host
+			proxyReq.Out.Header.Del("Cf-Access-Jwt-Assertion")
+			proxyReq.Out.Header.Set("Authorization", basicAuth)
+		},
+		Transport: transport,
+	}
+
+	return host, &routedTarget{
+		audience:    targetCfg.Audience,
+		basicHeader: basicAuth,
+		proxy:       reverseProxy,
+	}, nil
+}
+
+// ServeHTTP handles /healthz and authenticates all other requests before
+// proxying them to the matching iDRAC origin.
+//
+// Requests matching a configured Host header must carry a valid Cloudflare
+// Access JWT for that host audience. Authenticated requests receive upstream
+// Basic authorization and have Cf-Access-Jwt-Assertion removed.
+//
+// Example health check response body:
+//
+//	ok
+func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+	if request.URL.Path == "/healthz" {
+		writer.WriteHeader(http.StatusOK)
+		_, _ = writer.Write([]byte("ok\n"))
+
 		return
 	}
 
-	host := stripPort(strings.ToLower(strings.TrimSpace(r.Host)))
-	target, ok := s.targets[host]
-	if !ok {
-		http.Error(w, "unknown iDRAC host", http.StatusNotFound)
+	host := stripPort(strings.ToLower(strings.TrimSpace(request.Host)))
+	target, found := s.targets[host]
+	if !found {
+		http.Error(writer, "unknown iDRAC host", http.StatusNotFound)
+
 		return
 	}
 
-	rawToken := access.ExtractToken(r)
-	claims, err := s.verifier.Verify(r.Context(), rawToken, target.audience)
+	rawToken := access.ExtractToken(request)
+	claims, err := s.verifier.Verify(request.Context(), rawToken, target.audience)
 	if err != nil {
 		status := http.StatusUnauthorized
 		if errors.Is(err, access.ErrAudienceMismatch) {
 			status = http.StatusForbidden
 		}
+
 		s.logger.Warn("rejected request", "host", host, "status", status, "error", err)
-		http.Error(w, http.StatusText(status), status)
+		http.Error(writer, http.StatusText(status), status)
+
 		return
 	}
 
-	s.logger.Info("proxying authenticated iDRAC request", "host", host, "user", claims.Email, "method", r.Method, "path", r.URL.Path)
-	target.proxy.ServeHTTP(w, r)
+	s.logger.Info(
+		"proxying authenticated iDRAC request",
+		"host",
+		host,
+		"user",
+		claims.Email,
+		"method",
+		request.Method,
+		"path",
+		request.URL.Path,
+	)
+	target.proxy.ServeHTTP(writer, request)
 }
 
 func stripPort(host string) string {
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		return h
+	if stripped, _, err := net.SplitHostPort(host); err == nil {
+		return stripped
 	}
+
 	return host
 }

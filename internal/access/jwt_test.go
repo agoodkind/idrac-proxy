@@ -22,6 +22,7 @@ func generateTestKey(t *testing.T) *rsa.PrivateKey {
 	if err != nil {
 		t.Fatalf("generate RSA key: %v", err)
 	}
+
 	return key
 }
 
@@ -39,22 +40,30 @@ func serveTestJWKS(t *testing.T, kid string, pub *rsa.PublicKey) *httptest.Serve
 			},
 		},
 	}
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(payload)
-	}))
+
+	return httptest.NewServer(
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(payload)
+		}),
+	)
 }
 
 func signTestJWT(t *testing.T, kid string, key *rsa.PrivateKey, claims Claims) string {
 	t.Helper()
-	headerBytes, err := json.Marshal(jwtHeader{Algorithm: "RS256", KeyID: kid})
+	headerBytes, err := json.Marshal(jwtHeader{
+		Algorithm: "RS256",
+		KeyID:     kid,
+	})
 	if err != nil {
 		t.Fatalf("marshal header: %v", err)
 	}
+
 	payloadBytes, err := json.Marshal(claims)
 	if err != nil {
 		t.Fatalf("marshal claims: %v", err)
 	}
+
 	hEnc := base64.RawURLEncoding.EncodeToString(headerBytes)
 	pEnc := base64.RawURLEncoding.EncodeToString(payloadBytes)
 	signingInput := hEnc + "." + pEnc
@@ -63,6 +72,7 @@ func signTestJWT(t *testing.T, kid string, key *rsa.PrivateKey, claims Claims) s
 	if err != nil {
 		t.Fatalf("sign JWT: %v", err)
 	}
+
 	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
 }
 
@@ -74,8 +84,8 @@ func TestVerifySuccessAndErrors(t *testing.T) {
 
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 	verifier := NewVerifier("goodkind.cloudflareaccess.com", srv.Client())
-	verifier.SetCertsURL(srv.URL)
-	verifier.SetClock(func() time.Time { return now })
+	verifier.certsURL = srv.URL
+	verifier.now = func() time.Time { return now }
 
 	validClaims := Claims{
 		Email:     "alex@goodkind.io",
@@ -91,27 +101,40 @@ func TestVerifySuccessAndErrors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected valid token to succeed, got: %v", err)
 	}
+
 	if got.Email != "alex@goodkind.io" {
 		t.Fatalf("got email %q, want alex@goodkind.io", got.Email)
 	}
 
-	if _, err := verifier.Verify(context.Background(), validToken, "aud-xr11"); !errors.Is(err, ErrAudienceMismatch) {
+	if _, err := verifier.Verify(context.Background(), validToken, "aud-xr11"); !errors.Is(
+		err,
+		ErrAudienceMismatch,
+	) {
 		t.Fatalf("expected ErrAudienceMismatch, got: %v", err)
 	}
 
 	expiredClaims := validClaims
 	expiredClaims.ExpiresAt = now.Add(-1 * time.Minute).Unix()
 	expiredToken := signTestJWT(t, "test-kid-1", priv, expiredClaims)
-	if _, err := verifier.Verify(context.Background(), expiredToken, "aud-r640"); !errors.Is(err, ErrTokenExpired) {
+	if _, err := verifier.Verify(context.Background(), expiredToken, "aud-r640"); !errors.Is(
+		err,
+		ErrTokenExpired,
+	) {
 		t.Fatalf("expected ErrTokenExpired, got: %v", err)
 	}
 
 	badSigToken := signTestJWT(t, "test-kid-1", otherPriv, validClaims)
-	if _, err := verifier.Verify(context.Background(), badSigToken, "aud-r640"); !errors.Is(err, ErrInvalidToken) {
+	if _, err := verifier.Verify(context.Background(), badSigToken, "aud-r640"); !errors.Is(
+		err,
+		ErrInvalidToken,
+	) {
 		t.Fatalf("expected ErrInvalidToken for bad signature, got: %v", err)
 	}
 
-	if _, err := verifier.Verify(context.Background(), "", "aud-r640"); !errors.Is(err, ErrMissingToken) {
+	if _, err := verifier.Verify(context.Background(), "", "aud-r640"); !errors.Is(
+		err,
+		ErrMissingToken,
+	) {
 		t.Fatalf("expected ErrMissingToken, got: %v", err)
 	}
 }
