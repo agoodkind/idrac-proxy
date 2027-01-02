@@ -1,0 +1,16 @@
+replicaCount: 1
+
+image:
+  repository: ghcr.io/agoodkind/idrac-proxy
+  tag: latest
+  pullPolicy: Always
+
+service:
+  port: 8080
+
+teamDomain: ""
+listenAddr: ":8080"
+credentialsSecretName: idrac-proxy-credentials
+credentialsRevision: "1"
+
+targets: []

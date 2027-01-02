@@ -1,4 +1,4 @@
-package access
+package cloudflare
 
 import (
 	"context"
@@ -14,7 +14,17 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/agoodkind/idrac-proxy/internal/core"
 )
+
+type fixedClock struct {
+	now time.Time
+}
+
+func (c fixedClock) Now() time.Time {
+	return c.now
+}
 
 func generateTestKey(t *testing.T) *rsa.PrivateKey {
 	t.Helper()
@@ -49,7 +59,7 @@ func serveTestJWKS(t *testing.T, kid string, pub *rsa.PublicKey) *httptest.Serve
 	)
 }
 
-func signTestJWT(t *testing.T, kid string, key *rsa.PrivateKey, claims Claims) string {
+func signTestJWT(t *testing.T, kid string, key *rsa.PrivateKey, claims core.Claims) string {
 	t.Helper()
 	headerBytes, err := json.Marshal(jwtHeader{
 		Algorithm: "RS256",
@@ -83,11 +93,10 @@ func TestVerifySuccessAndErrors(t *testing.T) {
 	defer srv.Close()
 
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
-	verifier := NewVerifier("goodkind.cloudflareaccess.com", srv.Client())
+	verifier := NewVerifier("goodkind.cloudflareaccess.com", srv.Client(), fixedClock{now: now})
 	verifier.certsURL = srv.URL
-	verifier.now = func() time.Time { return now }
 
-	validClaims := Claims{
+	validClaims := core.Claims{
 		Email:     "alex@goodkind.io",
 		Subject:   "user-1",
 		Issuer:    "https://goodkind.cloudflareaccess.com",
@@ -108,7 +117,7 @@ func TestVerifySuccessAndErrors(t *testing.T) {
 
 	if _, err := verifier.Verify(context.Background(), validToken, "aud-xr11"); !errors.Is(
 		err,
-		ErrAudienceMismatch,
+		core.ErrAudienceMismatch,
 	) {
 		t.Fatalf("expected ErrAudienceMismatch, got: %v", err)
 	}
@@ -118,7 +127,7 @@ func TestVerifySuccessAndErrors(t *testing.T) {
 	expiredToken := signTestJWT(t, "test-kid-1", priv, expiredClaims)
 	if _, err := verifier.Verify(context.Background(), expiredToken, "aud-r640"); !errors.Is(
 		err,
-		ErrTokenExpired,
+		core.ErrTokenExpired,
 	) {
 		t.Fatalf("expected ErrTokenExpired, got: %v", err)
 	}
@@ -126,14 +135,14 @@ func TestVerifySuccessAndErrors(t *testing.T) {
 	badSigToken := signTestJWT(t, "test-kid-1", otherPriv, validClaims)
 	if _, err := verifier.Verify(context.Background(), badSigToken, "aud-r640"); !errors.Is(
 		err,
-		ErrInvalidToken,
+		core.ErrInvalidToken,
 	) {
 		t.Fatalf("expected ErrInvalidToken for bad signature, got: %v", err)
 	}
 
 	if _, err := verifier.Verify(context.Background(), "", "aud-r640"); !errors.Is(
 		err,
-		ErrMissingToken,
+		core.ErrMissingToken,
 	) {
 		t.Fatalf("expected ErrMissingToken, got: %v", err)
 	}

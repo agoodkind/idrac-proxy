@@ -1,0 +1,59 @@
+name: Publish
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    uses: agoodkind/go-makefile/.github/workflows/_ci.yml@main
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    secrets: inherit
+
+  publish-image:
+    needs: go
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: |
+            ghcr.io/agoodkind/idrac-proxy:latest
+            ghcr.io/agoodkind/idrac-proxy:${{ github.sha }}
+
+  publish-chart:
+    needs: go
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v4
+      - name: Log in to GHCR
+        env:
+          HELM_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: helm registry login ghcr.io --username "${{ github.actor }}" --password-stdin <<< "$HELM_TOKEN"
+      - name: Package and push OCI chart
+        run: |
+          helm package charts/idrac-proxy --version "0.1.${{ github.run_number }}" --app-version "${{ github.sha }}" --destination /tmp/charts
+          helm push "/tmp/charts/idrac-proxy-0.1.${{ github.run_number }}.tgz" oci://ghcr.io/agoodkind

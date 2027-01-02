@@ -4,7 +4,6 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -15,19 +14,17 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/agoodkind/idrac-proxy/internal/access"
-	"github.com/agoodkind/idrac-proxy/internal/proxy"
+	"github.com/agoodkind/idrac-proxy/internal/adapters/cloudflare"
+	"github.com/agoodkind/idrac-proxy/internal/adapters/config"
+	"github.com/agoodkind/idrac-proxy/internal/adapters/idrac"
+	"github.com/agoodkind/idrac-proxy/internal/core"
 )
 
 const (
 	defaultConfigPath        = "/etc/idrac-proxy/config.json"
-	defaultListenAddr        = ":8080"
 	defaultReadHeaderTimeout = 10 * time.Second
 	defaultShutdownTimeout   = 10 * time.Second
 )
-
-// ErrMissingTeamDomain reports a configuration file without team_domain.
-var ErrMissingTeamDomain = errors.New("config missing team_domain")
 
 var errServerPanic = errors.New("http server panic")
 
@@ -74,32 +71,26 @@ func Main() int {
 //	  ]
 //	}
 func Run(configPath string, logger *slog.Logger) error {
-	raw, err := os.ReadFile(configPath)
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	cfg, err := config.LoadFile(configPath)
 	if err != nil {
-		logger.Error("read config failed", "path", configPath, "error", err)
+		logger.Error("load config failed", "path", configPath, "error", err)
 
-		return fmt.Errorf("read config %q: %w", configPath, err)
+		return fmt.Errorf("load config %q: %w", configPath, err)
 	}
 
-	var cfg proxy.Config
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		logger.Error("parse config failed", "path", configPath, "error", err)
+	listenAddr, targets, err := core.ValidateConfig(cfg, config.EnvSecretReader{})
+	if err != nil {
+		logger.Error("validate config failed", "path", configPath, "error", err)
 
-		return fmt.Errorf("parse config %q: %w", configPath, err)
+		return fmt.Errorf("validate config %q: %w", configPath, err)
 	}
 
-	if cfg.TeamDomain == "" {
-		logger.Error("config missing team_domain", "path", configPath, "err", ErrMissingTeamDomain)
-
-		return fmt.Errorf("%w: %s", ErrMissingTeamDomain, configPath)
-	}
-
-	if cfg.ListenAddr == "" {
-		cfg.ListenAddr = defaultListenAddr
-	}
-
-	verifier := access.NewVerifier(cfg.TeamDomain, nil)
-	handler, err := proxy.NewServer(cfg, verifier, logger)
+	verifier := cloudflare.NewVerifier(cfg.TeamDomain, nil, nil)
+	handler, err := idrac.NewServer(targets, verifier, nil, nil, logger)
 	if err != nil {
 		logger.Error("initialize proxy server failed", "error", err)
 
@@ -107,7 +98,7 @@ func Run(configPath string, logger *slog.Logger) error {
 	}
 
 	httpServer := &http.Server{
-		Addr:              cfg.ListenAddr,
+		Addr:              listenAddr,
 		Handler:           handler,
 		ReadHeaderTimeout: defaultReadHeaderTimeout,
 	}
@@ -130,7 +121,7 @@ func Run(configPath string, logger *slog.Logger) error {
 			close(errCh)
 		}()
 
-		logger.Info("idrac-proxy listening", "addr", cfg.ListenAddr, "targets", len(cfg.Targets))
+		logger.Info("idrac-proxy listening", "addr", listenAddr, "targets", len(targets))
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
