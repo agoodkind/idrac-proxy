@@ -1,0 +1,6 @@
+apiVersion: v2
+name: idrac-proxy
+description: Cloudflare Access JWT reverse proxy for Dell iDRAC9 web consoles
+type: application
+version: 0.1.0
+appVersion: latest

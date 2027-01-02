@@ -1,6 +1,6 @@
-// Package access verifies Cloudflare Access JWT assertions using Cloudflare
-// published JWKS keys.
-package access
+// Package cloudflare verifies Cloudflare Access RS256 JWT assertions using
+// Cloudflare published JWKS keys.
+package cloudflare
 
 import (
 	"context"
@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/agoodkind/idrac-proxy/internal/core"
 )
 
 const (
@@ -28,16 +30,6 @@ const (
 )
 
 var (
-	// ErrMissingToken reports a request without a Cloudflare Access JWT.
-	ErrMissingToken = errors.New("missing cloudflare access jwt")
-	// ErrInvalidToken reports a malformed or cryptographically invalid JWT.
-	ErrInvalidToken = errors.New("invalid cloudflare access jwt")
-	// ErrTokenExpired reports a JWT whose exp claim is in the past.
-	ErrTokenExpired = errors.New("cloudflare access jwt expired")
-	// ErrAudienceMismatch reports a JWT missing the expected application aud.
-	ErrAudienceMismatch = errors.New("cloudflare access jwt audience mismatch")
-	// ErrIssuerMismatch reports a JWT from an unexpected team issuer.
-	ErrIssuerMismatch = errors.New("cloudflare access jwt issuer mismatch")
 	// ErrJWKSStatus reports a non-200 HTTP response from the JWKS endpoint.
 	ErrJWKSStatus = errors.New("unexpected jwks http status")
 	// ErrEmptyJWKS reports a JWKS payload containing zero RSA signing keys.
@@ -45,16 +37,6 @@ var (
 	// ErrRSAExponentOverflow reports an RSA public exponent outside int64.
 	ErrRSAExponentOverflow = errors.New("rsa exponent exceeds int64")
 )
-
-// Claims contains the verified fields extracted from a Cloudflare Access JWT.
-type Claims struct {
-	Email     string   `json:"email"`
-	Subject   string   `json:"sub"`
-	Issuer    string   `json:"iss"`
-	Audiences []string `json:"aud"`
-	ExpiresAt int64    `json:"exp"`
-	NotBefore int64    `json:"nbf"`
-}
 
 type jwtHeader struct {
 	Algorithm string `json:"alg"`
@@ -73,12 +55,18 @@ type jwksResponse struct {
 	Keys []jwkKey `json:"keys"`
 }
 
+type systemClock struct{}
+
+func (systemClock) Now() time.Time {
+	return time.Now()
+}
+
 // Verifier validates Cloudflare Access RS256 JWTs against cached JWKS keys.
 type Verifier struct {
 	issuer     string
 	certsURL   string
 	httpClient *http.Client
-	now        func() time.Time
+	clock      core.Clock
 
 	mu          sync.RWMutex
 	keys        map[string]*rsa.PublicKey
@@ -87,10 +75,13 @@ type Verifier struct {
 
 // NewVerifier creates a Cloudflare Access JWT verifier for teamDomain.
 //
-// Example teamDomain:
+// It normalizes the domain into an HTTPS issuer URL and configures the JWKS
+// certs endpoint with a default HTTP client and clock when omitted.
 //
-//	"goodkind.cloudflareaccess.com"
-func NewVerifier(teamDomain string, httpClient *http.Client) *Verifier {
+// Example teamDomain input:
+//
+//	"goodkind-io.cloudflareaccess.com"
+func NewVerifier(teamDomain string, httpClient *http.Client, clock core.Clock) *Verifier {
 	normalized := strings.TrimPrefix(
 		strings.TrimSuffix(strings.TrimSpace(teamDomain), "/"),
 		"https://",
@@ -100,24 +91,27 @@ func NewVerifier(teamDomain string, httpClient *http.Client) *Verifier {
 		httpClient = &http.Client{Timeout: defaultHTTPTimeout}
 	}
 
+	if clock == nil {
+		clock = systemClock{}
+	}
+
 	return &Verifier{
 		issuer:     issuer,
 		certsURL:   issuer + "/cdn-cgi/access/certs",
 		httpClient: httpClient,
-		now:        time.Now,
+		clock:      clock,
 		keys:       make(map[string]*rsa.PublicKey),
 	}
 }
 
-// ExtractToken reads the Cloudflare Access JWT from Cf-Access-Jwt-Assertion
-// or the CF_Authorization cookie.
+// ExtractToken reads the Cloudflare Access JWT from a request.
 //
-// It prefers the Cf-Access-Jwt-Assertion request header and falls back to the
+// It checks Cf-Access-Jwt-Assertion first and falls back to the
 // CF_Authorization cookie when the header is absent or empty.
 //
-// Example header value:
+// Example return value when Cf-Access-Jwt-Assertion is present:
 //
-//	"eyJhbGciOiJSUzI1NiIsImtpZCI6InRlc3QifQ.eyJlbWFpbCI6ImFAYi5jIn0.sig"
+//	"header.payload.signature"
 func ExtractToken(request *http.Request) string {
 	if token := strings.TrimSpace(request.Header.Get("Cf-Access-Jwt-Assertion")); token != "" {
 		return token
@@ -131,33 +125,32 @@ func ExtractToken(request *http.Request) string {
 	return strings.TrimSpace(cookie.Value)
 }
 
-// Verify parses and validates a Cloudflare Access JWT against
-// expectedAudience.
+// Verify parses and validates a Cloudflare Access JWT against expectedAudience.
 //
-// It checks RS256 signature validity against the cached JWKS set, verifies
-// issuer and expiration bounds, and confirms expectedAudience appears in aud.
+// It checks the RS256 signature against cached JWKS keys, validates issuer and
+// expiration bounds, and confirms expectedAudience appears in aud.
 //
-// Example verified Claims result:
+// Example verified claims result:
 //
-//	Claims{
+//	core.Claims{
 //	  Email:     "alex@goodkind.io",
-//	  Issuer:    "https://goodkind.cloudflareaccess.com",
+//	  Issuer:    "https://goodkind-io.cloudflareaccess.com",
 //	  Audiences: []string{"aud-r640"},
 //	}
 func (v *Verifier) Verify(
 	ctx context.Context,
 	rawToken string,
 	expectedAudience string,
-) (*Claims, error) {
+) (*core.Claims, error) {
 	if rawToken == "" {
-		return nil, ErrMissingToken
+		return nil, core.ErrMissingToken
 	}
 
 	parts := strings.Split(rawToken, ".")
 	if len(parts) != jwtSegmentCount {
 		slog.Warn("reject jwt with wrong segment count", "segments", len(parts))
 
-		return nil, fmt.Errorf("%w: expected 3 segments", ErrInvalidToken)
+		return nil, fmt.Errorf("%w: expected 3 segments", core.ErrInvalidToken)
 	}
 
 	header, err := unmarshalHeader(parts[0])
@@ -178,7 +171,7 @@ func (v *Verifier) Verify(
 	if err != nil {
 		slog.Warn("reject jwt with invalid signature encoding", "error", err)
 
-		return nil, fmt.Errorf("%w: decode signature: %w", ErrInvalidToken, err)
+		return nil, fmt.Errorf("%w: decode signature: %w", core.ErrInvalidToken, err)
 	}
 
 	pubKey, err := v.getKey(ctx, header.KeyID)
@@ -193,28 +186,33 @@ func (v *Verifier) Verify(
 	if err := rsa.VerifyPKCS1v15(pubKey, crypto.SHA256, digest[:], sigBytes); err != nil {
 		slog.Warn("reject jwt with invalid rsa signature", "kid", header.KeyID, "error", err)
 
-		return nil, fmt.Errorf("%w: signature verification failed: %w", ErrInvalidToken, err)
+		return nil, fmt.Errorf("%w: signature verification failed: %w", core.ErrInvalidToken, err)
 	}
 
 	if claims.Issuer != v.issuer {
 		slog.Warn("reject jwt with mismatched issuer", "got", claims.Issuer, "want", v.issuer)
 
-		return nil, fmt.Errorf("%w: got %q, want %q", ErrIssuerMismatch, claims.Issuer, v.issuer)
+		return nil, fmt.Errorf(
+			"%w: got %q, want %q",
+			core.ErrIssuerMismatch,
+			claims.Issuer,
+			v.issuer,
+		)
 	}
 
-	nowUnix := v.now().Unix()
+	nowUnix := v.clock.Now().Unix()
 	if claims.ExpiresAt <= nowUnix {
-		return nil, ErrTokenExpired
+		return nil, core.ErrTokenExpired
 	}
 
 	if claims.NotBefore > 0 && claims.NotBefore > nowUnix+notBeforeSkewSeconds {
 		slog.Warn("reject jwt not yet valid", "nbf", claims.NotBefore, "now", nowUnix)
 
-		return nil, fmt.Errorf("%w: token not yet valid", ErrInvalidToken)
+		return nil, fmt.Errorf("%w: token not yet valid", core.ErrInvalidToken)
 	}
 
 	if !slices.Contains(claims.Audiences, expectedAudience) {
-		return nil, ErrAudienceMismatch
+		return nil, core.ErrAudienceMismatch
 	}
 
 	return claims, nil
@@ -225,14 +223,14 @@ func unmarshalHeader(segment string) (*jwtHeader, error) {
 	if err != nil {
 		slog.Warn("decode jwt header failed", "err", err)
 
-		return nil, fmt.Errorf("%w: decode header: %w", ErrInvalidToken, err)
+		return nil, fmt.Errorf("%w: decode header: %w", core.ErrInvalidToken, err)
 	}
 
 	var header jwtHeader
 	if err := json.Unmarshal(headerBytes, &header); err != nil {
 		slog.Warn("parse jwt header failed", "err", err)
 
-		return nil, fmt.Errorf("%w: parse header: %w", ErrInvalidToken, err)
+		return nil, fmt.Errorf("%w: parse header: %w", core.ErrInvalidToken, err)
 	}
 
 	if header.Algorithm != "RS256" || header.KeyID == "" {
@@ -240,7 +238,7 @@ func unmarshalHeader(segment string) (*jwtHeader, error) {
 
 		return nil, fmt.Errorf(
 			"%w: unsupported alg %q or empty kid",
-			ErrInvalidToken,
+			core.ErrInvalidToken,
 			header.Algorithm,
 		)
 	}
@@ -248,19 +246,19 @@ func unmarshalHeader(segment string) (*jwtHeader, error) {
 	return &header, nil
 }
 
-func unmarshalClaims(segment string) (*Claims, error) {
+func unmarshalClaims(segment string) (*core.Claims, error) {
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(segment)
 	if err != nil {
 		slog.Warn("decode jwt payload failed", "err", err)
 
-		return nil, fmt.Errorf("%w: decode payload: %w", ErrInvalidToken, err)
+		return nil, fmt.Errorf("%w: decode payload: %w", core.ErrInvalidToken, err)
 	}
 
-	var claims Claims
+	var claims core.Claims
 	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
 		slog.Warn("parse jwt payload failed", "err", err)
 
-		return nil, fmt.Errorf("%w: parse payload: %w", ErrInvalidToken, err)
+		return nil, fmt.Errorf("%w: parse payload: %w", core.ErrInvalidToken, err)
 	}
 
 	return &claims, nil
@@ -286,7 +284,7 @@ func (v *Verifier) getKey(ctx context.Context, kid string) (*rsa.PublicKey, erro
 	if !found {
 		slog.Warn("unknown jwk key id after refresh", "kid", kid)
 
-		return nil, fmt.Errorf("%w: unknown key id %q", ErrInvalidToken, kid)
+		return nil, fmt.Errorf("%w: unknown key id %q", core.ErrInvalidToken, kid)
 	}
 
 	return key, nil
@@ -296,7 +294,8 @@ func (v *Verifier) refreshKeys(ctx context.Context) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	if !v.lastRefresh.IsZero() && v.now().Sub(v.lastRefresh) < minRefreshInterval &&
+	now := v.clock.Now()
+	if !v.lastRefresh.IsZero() && now.Sub(v.lastRefresh) < minRefreshInterval &&
 		len(v.keys) > 0 {
 		return nil
 	}
@@ -355,7 +354,7 @@ func (v *Verifier) refreshKeys(ctx context.Context) error {
 	}
 
 	v.keys = parsed
-	v.lastRefresh = v.now()
+	v.lastRefresh = now
 
 	return nil
 }

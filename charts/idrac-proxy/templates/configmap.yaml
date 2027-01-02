@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "idrac-proxy.fullname" . }}-config
+  labels:
+    {{- include "idrac-proxy.labels" . | nindent 4 }}
+data:
+  config.json: |
+    {{- dict "team_domain" .Values.teamDomain "listen_addr" .Values.listenAddr "targets" .Values.targets | toPrettyJson | nindent 4 }}
